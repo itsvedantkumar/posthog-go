@@ -306,6 +306,8 @@ func TestGetFeatureFlag_LocalEvaluation_GatedNoExperiment_SendsMinimalEvent(t *t
 		"$feature_flag",
 		"$feature_flag_response",
 		"$feature_flag_has_experiment",
+		// The definition has an id and no version.
+		"$feature_flag_id",
 		"locally_evaluated",
 		"$geoip_disable",
 		"$is_server",

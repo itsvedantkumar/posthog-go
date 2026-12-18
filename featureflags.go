@@ -277,6 +277,16 @@ type flagsState struct {
 	// JSON null aggregation_group_type_index, which target the person even on a flag
 	// aggregated by a group.
 	personConditions map[string]map[int]struct{}
+	// flagIdentities maps a flag key to the id and version of its definition, for
+	// $feature_flag_called events of flags evaluated from these definitions.
+	flagIdentities map[string]flagIdentity
+}
+
+// flagIdentity is the id and version of a flag definition. Each is nil when the
+// definition does not carry it as an integer.
+type flagIdentity struct {
+	id      *int
+	version *int
 }
 
 // dateContext returns the effective timezone and clock for reading dates in this
@@ -1125,6 +1135,8 @@ type flagDefinitions struct {
 	Timezone json.RawMessage `json:"timezone"`
 	// personConditions is flagsState.personConditions.
 	personConditions map[string]map[int]struct{}
+	// flagIdentities is flagsState.flagIdentities.
+	flagIdentities map[string]flagIdentity
 }
 
 // decodeFlagDefinitions rejects payloads that would crash preprocessing.
@@ -1138,19 +1150,23 @@ func decodeFlagDefinitions(data json.RawMessage) (flagDefinitions, error) {
 			return flagDefinitions{}, err
 		}
 	}
-	personConditions, err := findPersonConditions(data, decoded.Flags)
+	personConditions, flagIdentities, err := scanFlagDefinitions(data, decoded.Flags)
 	if err != nil {
 		return flagDefinitions{}, err
 	}
 	decoded.personConditions = personConditions
+	decoded.flagIdentities = flagIdentities
 	return decoded, nil
 }
 
-// findPersonConditions finds the conditions whose aggregation_group_type_index is an
-// explicit JSON null, which decoding into a pointer can't tell from an omitted one.
-func findPersonConditions(data json.RawMessage, flags []FeatureFlag) (map[string]map[int]struct{}, error) {
+// scanFlagDefinitions reads what decoding into FeatureFlag leaves out: the conditions
+// whose aggregation_group_type_index is an explicit JSON null, which decoding into a
+// pointer can't tell from an omitted one, and each definition's id and version.
+func scanFlagDefinitions(data json.RawMessage, flags []FeatureFlag) (map[string]map[int]struct{}, map[string]flagIdentity, error) {
 	var aggregations struct {
 		Flags []struct {
+			ID      json.RawMessage `json:"id"`
+			Version json.RawMessage `json:"version"`
 			Filters struct {
 				Groups []struct {
 					AggregationGroupTypeIndex json.RawMessage `json:"aggregation_group_type_index"`
@@ -1159,12 +1175,23 @@ func findPersonConditions(data json.RawMessage, flags []FeatureFlag) (map[string
 		} `json:"flags"`
 	}
 	if err := json.Unmarshal(data, &aggregations); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var personConditions map[string]map[int]struct{}
+	var flagIdentities map[string]flagIdentity
 	for i, flag := range aggregations.Flags {
 		if i >= len(flags) {
 			break
+		}
+		identity := flagIdentity{id: jsonInt(flag.ID), version: jsonInt(flag.Version)}
+		if identity.id != nil || identity.version != nil {
+			if flagIdentities == nil {
+				flagIdentities = make(map[string]flagIdentity, len(flags))
+			}
+			flagIdentities[flags[i].Key] = identity
+		} else {
+			// A later definition with the same key replaces an earlier one, as in flagsByKey.
+			delete(flagIdentities, flags[i].Key)
 		}
 		for j, condition := range flag.Filters.Groups {
 			if !bytes.Equal(bytes.TrimSpace(condition.AggregationGroupTypeIndex), []byte("null")) {
@@ -1179,7 +1206,16 @@ func findPersonConditions(data json.RawMessage, flags []FeatureFlag) (map[string
 			personConditions[flags[i].Key][j] = struct{}{}
 		}
 	}
-	return personConditions, nil
+	return personConditions, flagIdentities, nil
+}
+
+// jsonInt returns the integer a raw JSON value holds, or nil for anything else.
+func jsonInt(raw json.RawMessage) *int {
+	n, err := strconv.Atoi(string(bytes.TrimSpace(raw)))
+	if err != nil {
+		return nil
+	}
+	return &n
 }
 
 // validateVariants rejects the one shape known to panic during preprocessing.
@@ -1221,6 +1257,7 @@ func (poller *FeatureFlagsPoller) applyFlagDefinitions(data json.RawMessage, dec
 		projectLocation:         parseProjectTimezone(decoded.Timezone),
 		definitions:             data,
 		personConditions:        decoded.personConditions,
+		flagIdentities:          decoded.flagIdentities,
 	}
 	poller.state.Store(state)
 	poller.warnAboutUnresolvableFlags(state)
@@ -1690,6 +1727,9 @@ type flagValueAndPayload struct {
 	err              error
 	locallyEvaluated bool
 	hasExperiment    *bool
+	// identity is the id and version of the local definition that produced a locally
+	// evaluated value; zero otherwise.
+	identity flagIdentity
 	// minimalFlagCalledEvents carries the minimal $feature_flag_called gate
 	// from whichever source produced the value (local definitions or the
 	// remote /flags response).
@@ -1742,6 +1782,10 @@ func (poller *FeatureFlagsPoller) GetFeatureFlagWithPayload(flagConfig FeatureFl
 	}
 
 	locallyEvaluated := err == nil && result != nil
+	var identity flagIdentity
+	if locallyEvaluated {
+		identity = state.flagIdentities[flag.Key]
+	}
 	flagFailed := false
 	errorsWhileComputingFlags := false
 	hasExperiment := flag.HasExperiment
@@ -1790,7 +1834,7 @@ func (poller *FeatureFlagsPoller) GetFeatureFlagWithPayload(flagConfig FeatureFl
 		}
 	}
 
-	return flagValueAndPayload{value: result, payload: payload, err: err, locallyEvaluated: locallyEvaluated, hasExperiment: hasExperiment, minimalFlagCalledEvents: minimalFlagCalledEvents, flagFailed: flagFailed, errorsWhileComputingFlags: errorsWhileComputingFlags}
+	return flagValueAndPayload{value: result, payload: payload, err: err, locallyEvaluated: locallyEvaluated, hasExperiment: hasExperiment, identity: identity, minimalFlagCalledEvents: minimalFlagCalledEvents, flagFailed: flagFailed, errorsWhileComputingFlags: errorsWhileComputingFlags}
 }
 
 func (poller *FeatureFlagsPoller) getFeatureFlag(flagConfig FeatureFlagPayload) (FeatureFlag, error) {

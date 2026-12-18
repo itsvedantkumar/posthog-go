@@ -1154,6 +1154,7 @@ func (c *client) getFeatureFlagResultWithContext(ctx context.Context, flagConfig
 	var hasPayload, hasVariant bool
 	var locallyEvaluated bool
 	var hasExperiment *bool
+	var identity flagIdentity
 	var minimalFlagCalledEvents bool
 
 	if c.featureFlagsPoller != nil {
@@ -1162,6 +1163,7 @@ func (c *client) getFeatureFlagResultWithContext(ctx context.Context, flagConfig
 		flagValue = combined.value
 		locallyEvaluated = combined.locallyEvaluated
 		hasExperiment = combined.hasExperiment
+		identity = combined.identity
 		minimalFlagCalledEvents = combined.minimalFlagCalledEvents
 		err = combined.err
 		evalResult.Value = flagValue
@@ -1238,6 +1240,12 @@ func (c *client) getFeatureFlagResultWithContext(ctx context.Context, flagConfig
 			if evalResult.FlagDetail.Reason != nil {
 				properties.Set("$feature_flag_reason", evalResult.FlagDetail.Reason.Description)
 			}
+		}
+		if identity.id != nil {
+			properties.Set("$feature_flag_id", *identity.id)
+		}
+		if identity.version != nil {
+			properties.Set("$feature_flag_version", *identity.version)
 		}
 
 		errorString := evalResult.GetErrorString()
@@ -1658,8 +1666,11 @@ func (c *client) populateLocalEvaluations(records map[string]evaluatedFlagRecord
 			continue
 		}
 
+		identity := state.flagIdentities[storedFlag.Key]
 		record := evaluatedFlagRecord{
 			Key:                     storedFlag.Key,
+			ID:                      identity.id,
+			Version:                 identity.version,
 			LocallyEvaluated:        true,
 			HasExperiment:           storedFlag.HasExperiment,
 			MinimalFlagCalledEvents: minimalFlagCalledEvents,
